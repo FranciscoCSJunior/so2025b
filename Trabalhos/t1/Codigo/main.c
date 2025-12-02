@@ -12,6 +12,7 @@
 #include "terminal.h"
 #include "es.h"
 #include "dispositivos.h"
+#include "random.h"
 
 #include <stdlib.h>
 #include <stdio.h>
@@ -26,6 +27,7 @@ typedef struct {
   relogio_t *relogio;
   console_t *console;
   es_t *es;
+  random_t *random;
   controle_t *controle;
 } hardware_t;
 
@@ -55,6 +57,7 @@ static void cria_hardware(hardware_t *hw)
   // cria dispositivos de E/S
   hw->console = console_cria();
   hw->relogio = relogio_cria();
+  hw->random = random_cria();
 
   // cria o controlador de E/S e registra os dispositivos
   //   por exemplo, o dispositivo 8 do controlador de E/S (e da CPU) será o
@@ -68,6 +71,8 @@ static void cria_hardware(hardware_t *hw)
   // registra os 4 dispositivos do relógio
   es_registra_dispositivo(hw->es, D_RELOGIO_INSTRUCOES, hw->relogio, 0, relogio_leitura, NULL);
   es_registra_dispositivo(hw->es, D_RELOGIO_REAL      , hw->relogio, 1, relogio_leitura, NULL);
+  // registra dispositivo rand (id 0 do controlador random)
+  es_registra_dispositivo(hw->es, D_RAND, hw->random, 0, random_leitura, NULL);
 
   // cria a unidade de execução e inicializa com a memória e o controlador de E/S
   hw->cpu = cpu_cria(hw->mem, hw->es);
@@ -83,6 +88,7 @@ static void destroi_hardware(hardware_t *hw)
   cpu_destroi(hw->cpu);
   es_destroi(hw->es);
   relogio_destroi(hw->relogio);
+  random_destroi(hw->random);
   console_destroi(hw->console);
   mem_destroi(hw->mem);
 }

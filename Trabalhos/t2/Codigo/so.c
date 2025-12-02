@@ -31,9 +31,38 @@ struct so_t {
   es_t *es;
   console_t *console;
   bool erro_interno;
+  int verbose; /* controla prints de debug (0=quiet, 1=verbose) */
 
   int regA, regX, regPC, regERRO; // cópia do estado da CPU
   // t2: tabela de processos, processo corrente, pendências, etc
+  // tabela de processos
+  proc_t processos[SO_MAX_PROCESSOS];
+  // próximo número serial para atribuir ao pid (não reutilizado)
+  int pid_serial_next;
+  // índice na tabela do processo atualmente em execução (-1 se nenhum)
+  int idx_corrente;
+  // fila circular de índices de processos prontos (round-robin)
+  int fila[SO_MAX_PROCESSOS];
+  int fila_head;
+  int fila_tail;
+  int fila_count;
+  // quantum (em número de interrupções de relógio) e contador restante
+  int quantum;
+  int quantum_restante;
+  int scheduler_mode; // SCHED_RR or SCHED_PRIO
+  /* métricas do sistema */
+  int total_proc_criados;
+  long long tick_count; /* número de ticks de relógio desde o início */
+  long long instr_count; /* instruções medidas = tick_count * INTERVALO_INTERRUPCAO */
+  long long idle_instr; /* instruções em que o sistema ficou ocioso */
+  int interrupts_count[64]; /* contador por tipo de IRQ (indexado por irq) */
+  int total_preempcoes;
+  int init_pid; /* pid do processo init (para detectar fim) */
+  /* buffer simples para diagnóstico: registra (pid,pc) já reportados
+     para evitar spam ao mostrar qual processo faz chamadas de sistema */
+  int diag_buf_pid[32];
+  int diag_buf_pc[32];
+  int diag_buf_next;
 };
 
 
@@ -61,12 +90,73 @@ so_t *so_cria(cpu_t *cpu, mem_t *mem, es_t *es, console_t *console)
   self->es = es;
   self->console = console;
   self->erro_interno = false;
+  /* controla verbosidade via variável de ambiente SO_VERBOSE (1 ativa) */
+  {
+    char *v = getenv("SO_VERBOSE");
+    self->verbose = (v != NULL && v[0] == '1') ? 1 : 0;
+  }
+
+  /* inicializa a tabela de processos */
+  for (int i = 0; i < SO_MAX_PROCESSOS; i++) {
+    self->processos[i].pid = 0;
+    self->processos[i].estado = PROC_MORTO;
+    self->processos[i].regA = 0;
+    self->processos[i].regPC = 0;
+    self->processos[i].regX = 0;
+    self->processos[i].regERRO = ERR_OK;
+    self->processos[i].dev_entrada = D_TERM_A_TECLADO; // default, será ajustado ao criar processo
+    self->processos[i].dev_saida = D_TERM_A_TELA;
+    self->processos[i].waiting_pid = 0;
+    self->processos[i].pending_es_op = 0;
+    self->processos[i].pending_es_data = 0;
+    self->processos[i].prio = 0.5;
+    self->processos[i].quantum = 0;
+    self->processos[i].created_tick = 0;
+    self->processos[i].end_tick = 0;
+    self->processos[i].num_preempcoes = 0;
+    self->processos[i].entries_pronto = 0;
+    self->processos[i].entries_bloqueado = 0;
+    self->processos[i].entries_exec = 0;
+    self->processos[i].time_pronto = 0;
+    self->processos[i].time_bloqueado = 0;
+    self->processos[i].time_exec = 0;
+    self->processos[i].last_state_tick = 0;
+    self->processos[i].last_scheduled_tick = 0;
+    self->processos[i].last_unblock_tick = 0;
+    self->processos[i].response_time_accum = 0;
+    self->processos[i].response_count = 0;
+  }
+  self->pid_serial_next = 1; // pid começa em 1
+  self->idx_corrente = -1;   // nenhum processo em execução inicialmente
+  // inicializa fila de prontos
+  self->fila_head = 0;
+  self->fila_tail = 0;
+  self->fila_count = 0;
+  // quantum default (em número de interrupções do relógio)
+  self->quantum = 2; // ajuste conforme necessário
+  self->quantum_restante = self->quantum;
+  self->scheduler_mode = SCHED_RR;
+  self->total_proc_criados = 0;
+  self->tick_count = 0;
+  self->instr_count = 0;
+  self->idle_instr = 0;
+  for (int i = 0; i < 64; i++) self->interrupts_count[i] = 0;
+  self->total_preempcoes = 0;
+  self->init_pid = 0;
+  /* inicializa buffer de diagnóstico */
+  for (int i = 0; i < 32; i++) { self->diag_buf_pid[i] = -1; self->diag_buf_pc[i] = -1; }
+  self->diag_buf_next = 0;
+  
 
   // quando a CPU executar uma instrução CHAMAC, deve chamar a função
   //   so_trata_interrupcao, com primeiro argumento um ptr para o SO
   cpu_define_chamaC(self->cpu, so_trata_interrupcao, self);
-
   return self;
+}
+
+void so_set_scheduler_mode(so_t *self, int mode)
+{
+  if (mode == SCHED_RR || mode == SCHED_PRIO) self->scheduler_mode = mode;
 }
 
 void so_destroi(so_t *self)
@@ -86,6 +176,34 @@ static void so_trata_irq(so_t *self, int irq);
 static void so_trata_pendencias(so_t *self);
 static void so_escalona(so_t *self);
 static int so_despacha(so_t *self);
+static void enqueue_proc(so_t *self, int idx);
+static int dequeue_proc(so_t *self);
+static void so_imprime_relatorio(so_t *self);
+
+// implementação do relatório final de métricas (top-level)
+static void so_imprime_relatorio(so_t *self)
+{
+  console_printf("SO: ===== RELATÓRIO FINAL =====");
+  console_printf("SO: ticks=%lld instr=%lld idle_instr=%lld", self->tick_count, self->instr_count, self->idle_instr);
+  console_printf("SO: total_proc_criados=%d total_preempcoes=%d", self->total_proc_criados, self->total_preempcoes);
+  // interrupções por tipo (imprime apenas as não-zero)
+  for (int irq = 0; irq < 64; irq++) {
+    if (self->interrupts_count[irq] != 0) {
+      console_printf("SO: irq %d => %d", irq, self->interrupts_count[irq]);
+    }
+  }
+
+  console_printf("SO: detalhes por processo:");
+  for (int i = 0; i < SO_MAX_PROCESSOS; i++) {
+    proc_t *pr = &self->processos[i];
+    if (pr->pid == 0) continue;
+    long long avg_response = 0;
+    if (pr->response_count > 0) avg_response = pr->response_time_accum / pr->response_count;
+    console_printf("PROC pid=%d estado=%d criado_tick=%d fim_tick=%d exec_instr=%lld pronto_instr=%lld bloqueado_instr=%lld preempcoes=%d prio=%.3f entries_exec=%d entries_pronto=%d entries_bloq=%d resp_avg=%lld",
+                   pr->pid, pr->estado, pr->created_tick, pr->end_tick, pr->time_exec, pr->time_pronto, pr->time_bloqueado, pr->num_preempcoes, pr->prio, pr->entries_exec, pr->entries_pronto, pr->entries_bloqueado, avg_response);
+  }
+  console_printf("SO: ===== FIM DO RELATÓRIO =====");
+}
 
 // função a ser chamada pela CPU quando executa a instrução CHAMAC, no tratador de
 //   interrupção em assembly
@@ -105,8 +223,9 @@ static int so_trata_interrupcao(void *argC, int reg_A)
 {
   so_t *self = argC;
   irq_t irq = reg_A;
+  if (irq >= 0 && irq < 64) self->interrupts_count[irq]++;
   // esse print polui bastante, recomendo tirar quando estiver com mais confiança
-  console_printf("SO: recebi IRQ %d (%s)", irq, irq_nome(irq));
+  if (self->verbose) console_printf("SO: recebi IRQ %d (%s)", irq, irq_nome(irq));
   // salva o estado da cpu no descritor do processo que foi interrompido
   so_salva_estado_da_cpu(self);
   // faz o atendimento da interrupção
@@ -125,33 +244,163 @@ static void so_salva_estado_da_cpu(so_t *self)
   //   processo corrente. os valores dos registradores foram colocados pela
   //   CPU na memória, nos endereços CPU_END_PC etc. O registrador X foi salvo
   //   pelo tratador de interrupção (ver trata_irq.asm) no endereço 59
-  // se não houver processo corrente, não faz nada
-  if (mem_le(self->mem, CPU_END_A, &self->regA) != ERR_OK
-      || mem_le(self->mem, CPU_END_PC, &self->regPC) != ERR_OK
-      || mem_le(self->mem, CPU_END_erro, &self->regERRO) != ERR_OK
-      || mem_le(self->mem, 59, &self->regX)) {
-    console_printf("SO: erro na leitura dos registradores");
+  // se não houver processo corrente, salva nos campos temporários do SO
+  if (self->idx_corrente == -1) {
+    if (mem_le(self->mem, CPU_END_A, &self->regA) != ERR_OK
+        || mem_le(self->mem, CPU_END_PC, &self->regPC) != ERR_OK
+        || mem_le(self->mem, CPU_END_erro, &self->regERRO) != ERR_OK
+        || mem_le(self->mem, 59, &self->regX)) {
+      console_printf("SO: erro na leitura dos registradores");
+      self->erro_interno = true;
+    }
+    return;
+  }
+
+  // há um processo corrente: grava os registradores no descritor do processo
+  proc_t *pr = &self->processos[self->idx_corrente];
+  if (mem_le(self->mem, CPU_END_A, &pr->regA) != ERR_OK
+      || mem_le(self->mem, CPU_END_PC, &pr->regPC) != ERR_OK
+      || mem_le(self->mem, CPU_END_erro, &pr->regERRO) != ERR_OK
+      || mem_le(self->mem, 59, &pr->regX) != ERR_OK) {
+    console_printf("SO: erro na leitura dos registradores para o processo");
     self->erro_interno = true;
   }
 }
 
 static void so_trata_pendencias(so_t *self)
 {
-  // t2: realiza ações que não são diretamente ligadas com a interrupção que
-  //   está sendo atendida:
-  // - E/S pendente
-  // - desbloqueio de processos
-  // - contabilidades
-  // - etc
+  // realiza ações que não são diretamente ligadas com a interrupção que
+  // está sendo atendida:
+  // - E/S pendente: verifica dispositivos e realiza operações pendentes
+  // - desbloqueio de processos esperando outros pids
+  for (int i = 0; i < SO_MAX_PROCESSOS; i++) {
+    proc_t *pr = &self->processos[i];
+    if (pr->pending_es_op == 0) continue;
+
+    if (pr->pending_es_op == 1) {
+      // leitura pendente
+      int dev_ok = pr->dev_entrada + (TERM_TECLADO_OK - TERM_TECLADO);
+      int estado;
+      if (es_le(self->es, dev_ok, &estado) != ERR_OK) {
+        console_printf("SO: problema no acesso ao estado do dispositivo (pendente LE)");
+        self->erro_interno = true;
+        continue;
+      }
+      if (estado == 0) continue; // ainda não pronto
+      int dado;
+      if (es_le(self->es, pr->dev_entrada, &dado) != ERR_OK) {
+        console_printf("SO: problema na leitura do dispositivo (pendente LE)");
+        self->erro_interno = true;
+        continue;
+      }
+      pr->regA = dado;
+      pr->pending_es_op = 0;
+      pr->pending_es_data = 0;
+      if (pr->estado == PROC_BLOQUEADO) {
+        // contabiliza tempo em bloqueado
+        int delta = (int)(self->tick_count - pr->last_state_tick);
+        if (delta > 0) pr->time_bloqueado += (long long)delta * INTERVALO_INTERRUPCAO;
+        pr->estado = PROC_PRONTO;
+        pr->entries_pronto++;
+        pr->last_state_tick = (int)self->tick_count;
+        // registra tempo de resposta: tempo entre desbloquear e ser escalonado
+        pr->last_unblock_tick = (int)self->tick_count;
+        enqueue_proc(self, i);
+      }
+    } else if (pr->pending_es_op == 2) {
+      // escrita pendente
+      int dev_ok = pr->dev_saida + (TERM_TELA_OK - TERM_TELA);
+      int estado;
+      if (es_le(self->es, dev_ok, &estado) != ERR_OK) {
+        console_printf("SO: problema no acesso ao estado do dispositivo (pendente ESCR)");
+        self->erro_interno = true;
+        continue;
+      }
+      if (estado == 0) continue; // ainda não pronto
+      int dado = pr->pending_es_data; // valor salvo no momento do bloqueio
+      if (es_escreve(self->es, pr->dev_saida, dado) != ERR_OK) {
+        console_printf("SO: problema na escrita do dispositivo (pendente ESCR)");
+        self->erro_interno = true;
+        continue;
+      }
+      pr->regA = 0;
+      pr->pending_es_op = 0;
+      pr->pending_es_data = 0;
+      if (pr->estado == PROC_BLOQUEADO) {
+        int delta = (int)(self->tick_count - pr->last_state_tick);
+        if (delta > 0) pr->time_bloqueado += (long long)delta * INTERVALO_INTERRUPCAO;
+        pr->estado = PROC_PRONTO;
+        pr->entries_pronto++;
+        pr->last_state_tick = (int)self->tick_count;
+        pr->last_unblock_tick = (int)self->tick_count;
+        enqueue_proc(self, i);
+      }
+    }
+  }
+
+  // acorda processos que estavam esperando a morte de outro processo
+  // (será tratado ao matar um processo, mas também checamos aqui por segurança)
+  // nada a fazer aqui adicionalmente
 }
 
 static void so_escalona(so_t *self)
 {
-  // escolhe o próximo processo a executar, que passa a ser o processo
-  //   corrente; pode continuar sendo o mesmo de antes ou não
-  // t2: na primeira versão, escolhe um processo pronto caso o processo
-  //   corrente não possa continuar executando, senão deixa o mesmo processo.
-  //   depois, implementa um escalonador melhor
+  // Escolhe o próximo processo a executar e atualiza `idx_corrente`.
+  // Regras simples (conforme README):
+  // - se existe um processo atualmente em execução e seu estado é
+  //   PROC_EXECUTANDO, mantém esse processo como corrente;
+  // - caso contrário, escolhe o primeiro índice na tabela cujo estado
+  //   seja PROC_PRONTO, marca-o como PROC_EXECUTANDO e passa a ser
+  //   o processo corrente (`idx_corrente`);
+  // - se não houver processo pronto, define `idx_corrente = -1`.
+
+  // se já existe um processo em execução e ele continua executando,
+  // não faz nada
+  if (self->idx_corrente != -1) {
+    proc_t *cur = &self->processos[self->idx_corrente];
+    if (cur->estado == PROC_EXECUTANDO) {
+      return; // mantém o processo corrente
+    }
+  }
+
+  int novo_idx = -1;
+  if (self->scheduler_mode == SCHED_RR) {
+    // usa fila round-robin: pega o primeiro da fila de prontos
+    novo_idx = dequeue_proc(self);
+    if (novo_idx == -1) {
+      self->idx_corrente = -1;
+      return;
+    }
+  } else {
+    // scheduler por prioridade: escolhe o processo PRONTO com menor valor de prio
+    double best_prio = 1e9;
+    for (int i = 0; i < SO_MAX_PROCESSOS; i++) {
+      if (self->processos[i].estado == PROC_PRONTO) {
+        double p = self->processos[i].prio;
+        if (p < best_prio) { best_prio = p; novo_idx = i; }
+      }
+    }
+    if (novo_idx == -1) {
+      self->idx_corrente = -1;
+      return;
+    }
+  }
+
+  // escolhe o novo processo
+  self->processos[novo_idx].estado = PROC_EXECUTANDO;
+  // atualiza métricas de transição de estado: tempo no estado PRONTO
+  proc_t *pr = &self->processos[novo_idx];
+  // contabiliza tempo em PRONTO desde last_state_tick
+  if (pr->last_state_tick > 0) {
+    int delta = (int)(self->tick_count - pr->last_state_tick);
+    if (delta > 0) pr->time_pronto += (long long)delta * INTERVALO_INTERRUPCAO;
+  }
+  pr->entries_exec++;
+  pr->last_scheduled_tick = (int)self->tick_count;
+  pr->last_state_tick = (int)self->tick_count;
+  self->idx_corrente = novo_idx;
+  // reinicia o contador de quantum com o quantum do processo
+  self->quantum_restante = pr->quantum;
 }
 
 static int so_despacha(so_t *self)
@@ -161,15 +410,22 @@ static int so_despacha(so_t *self)
   //   senão retorna 1
   // o valor retornado será o valor de retorno de CHAMAC, e será colocado no 
   //   registrador A para o tratador de interrupção (ver trata_irq.asm).
-  if (mem_escreve(self->mem, CPU_END_A, self->regA) != ERR_OK
-      || mem_escreve(self->mem, CPU_END_PC, self->regPC) != ERR_OK
-      || mem_escreve(self->mem, CPU_END_erro, self->regERRO) != ERR_OK
-      || mem_escreve(self->mem, 59, self->regX)) {
-    console_printf("SO: erro na escrita dos registradores");
-    self->erro_interno = true;
+  if (self->idx_corrente == -1) {
+    // sem processo corrente: indica ao tratador que deve suspender a CPU
+    // (retorna 1). Não restaura registradores para um processo inexistente.
+    return 1;
+  } else {
+    proc_t *pr = &self->processos[self->idx_corrente];
+    if (mem_escreve(self->mem, CPU_END_A, pr->regA) != ERR_OK
+        || mem_escreve(self->mem, CPU_END_PC, pr->regPC) != ERR_OK
+        || mem_escreve(self->mem, CPU_END_erro, pr->regERRO) != ERR_OK
+        || mem_escreve(self->mem, 59, pr->regX) != ERR_OK) {
+      console_printf("SO: erro na escrita dos registradores do processo");
+      self->erro_interno = true;
+    }
   }
   if (self->erro_interno) return 1;
-  else return 0;
+  return 0;
 }
 
 
@@ -248,6 +504,37 @@ static void so_trata_reset(so_t *self)
 
   // altera o PC para o endereço de carga
   self->regPC = ender; // deveria ser no processo
+
+  /* cria a entrada do processo 'init' na tabela de processos */
+  int idx_free = -1;
+  for (int i = 0; i < SO_MAX_PROCESSOS; i++) {
+    if (self->processos[i].estado == PROC_MORTO) { idx_free = i; break; }
+  }
+  if (idx_free == -1) {
+    console_printf("SO: sem espaço para criar processo init");
+    self->erro_interno = true;
+    return;
+  }
+  proc_t *pr = &self->processos[idx_free];
+  pr->pid = self->pid_serial_next++;
+  pr->estado = PROC_EXECUTANDO;
+  pr->regA = 0;
+  pr->regPC = ender;
+  pr->regX = 0;
+  pr->regERRO = ERR_OK;
+  pr->waiting_pid = 0;
+  pr->pending_es_op = 0;
+  pr->pending_es_data = 0;
+  /* marca este processo como o corrente */
+  self->idx_corrente = idx_free;
+  pr->created_tick = (int)self->tick_count;
+  self->total_proc_criados++;
+  /* mapeia dispositivos de I/O por índice (terminal A,B,C,..) */
+  pr->dev_entrada = D_TERM_A + idx_free * 4 + TERM_TECLADO;
+  pr->dev_saida = D_TERM_A + idx_free * 4 + TERM_TELA;
+  console_printf("SO: processo init criado pid=%d idx=%d carga=%d", pr->pid, idx_free, ender);
+  // registra pid do processo init para detectar término
+  self->init_pid = pr->pid;
 }
 
 // interrupção gerada quando a CPU identifica um erro
@@ -276,10 +563,44 @@ static void so_trata_irq_relogio(so_t *self)
     console_printf("SO: problema da reinicialização do timer");
     self->erro_interno = true;
   }
-  // t2: deveria tratar a interrupção
-  //   por exemplo, decrementa o quantum do processo corrente, quando se tem
-  //   um escalonador com quantum
-  console_printf("SO: interrupção do relógio (não tratada)");
+  // incrementa o contador de ticks e instruções
+  self->tick_count++;
+  self->instr_count += INTERVALO_INTERRUPCAO;
+  // se não há processos prontos/executando, conta tempo ocioso
+  bool any_active = false;
+  for (int i = 0; i < SO_MAX_PROCESSOS; i++) {
+    if (self->processos[i].estado == PROC_PRONTO || self->processos[i].estado == PROC_EXECUTANDO) { any_active = true; break; }
+  }
+  if (!any_active) self->idle_instr += INTERVALO_INTERRUPCAO;
+
+  // trata preempção por quantum (round-robin ou prioridade)
+  if (self->idx_corrente != -1) {
+    self->quantum_restante--;
+    if (self->quantum_restante <= 0) {
+      proc_t *cur = &self->processos[self->idx_corrente];
+      if (cur->estado == PROC_EXECUTANDO) {
+        // calcula t_exec (em ticks) desde que foi escalonado
+        int t_exec = (int)(self->tick_count - cur->last_scheduled_tick);
+        if (cur->quantum > 0) {
+          double frac = (double)t_exec / (double)cur->quantum;
+          cur->prio = (cur->prio + frac) / 2.0;
+        }
+        // atualiza tempo de execução acumulado (em instruções)
+        cur->time_exec += (long long)t_exec * INTERVALO_INTERRUPCAO;
+        // preempção conta como perda de processador
+        cur->num_preempcoes++;
+        self->total_preempcoes++;
+        if (self->verbose) console_printf("SO: quantum esgotado para pid=%d, preempção (t_exec=%d prio=%.3f)", cur->pid, t_exec, cur->prio);
+        if (self->scheduler_mode == SCHED_RR) {
+          enqueue_proc(self, self->idx_corrente);
+        }
+        cur->estado = PROC_PRONTO;
+        // atualizar last_state_tick: fechar período de execução
+        cur->last_state_tick = (int)self->tick_count;
+        self->idx_corrente = -1; // força escalonamento
+      }
+    }
+  }
 }
 
 // foi gerada uma interrupção para a qual o SO não está preparado
@@ -301,13 +622,108 @@ static void so_chamada_cria_proc(so_t *self);
 static void so_chamada_mata_proc(so_t *self);
 static void so_chamada_espera_proc(so_t *self);
 
+// helper: aloca uma entrada livre na tabela de processos
+// retorna índice da tabela alocada ou -1 se não houver espaço
+static int so_aloca_processo(so_t *self)
+{
+  for (int i = 0; i < SO_MAX_PROCESSOS; i++) {
+    if (self->processos[i].estado == PROC_MORTO) {
+      proc_t *pr = &self->processos[i];
+      pr->pid = self->pid_serial_next++;
+      pr->estado = PROC_PRONTO;
+      pr->regA = 0;
+      pr->regPC = 0;
+      pr->regX = 0;
+      pr->regERRO = ERR_OK;
+      pr->dev_entrada = D_TERM_A + i * 4 + TERM_TECLADO;
+      pr->dev_saida = D_TERM_A + i * 4 + TERM_TELA;
+      pr->waiting_pid = 0;
+      pr->pending_es_op = 0;
+      pr->pending_es_data = 0;
+      pr->in_queue = 0;
+      pr->prio = 0.5;
+      pr->quantum = self->quantum;
+      pr->created_tick = (int)self->tick_count;
+      self->total_proc_criados++;
+      return i;
+    }
+  }
+  return -1;
+}
+
+// fila helpers
+static void enqueue_proc(so_t *self, int idx)
+{
+  if (idx < 0 || idx >= SO_MAX_PROCESSOS) return;
+  proc_t *pr = &self->processos[idx];
+  if (pr->in_queue) return; // já enfileirado
+  if (self->fila_count >= SO_MAX_PROCESSOS) {
+    console_printf("SO: fila cheia, não é possível enfileirar processo %d", pr->pid);
+    return;
+  }
+  self->fila[self->fila_tail] = idx;
+  self->fila_tail = (self->fila_tail + 1) % SO_MAX_PROCESSOS;
+  self->fila_count++;
+  pr->in_queue = 1;
+}
+
+static int dequeue_proc(so_t *self)
+{
+  while (self->fila_count > 0) {
+    int idx = self->fila[self->fila_head];
+    self->fila_head = (self->fila_head + 1) % SO_MAX_PROCESSOS;
+    self->fila_count--;
+    // marca que não está mais na fila
+    self->processos[idx].in_queue = 0;
+    // só retorna se o processo ainda estiver pronto
+    if (self->processos[idx].estado == PROC_PRONTO) return idx;
+    // caso contrário, ignora (pode ter sido morto ou bloqueado)
+  }
+  return -1;
+}
+
 static void so_trata_irq_chamada_sistema(so_t *self)
 {
-  // a identificação da chamada está no registrador A
-  // t2: com processos, o reg A deve estar no descritor do processo corrente
-  int id_chamada = self->regA;
-  console_printf("SO: chamada de sistema %d", id_chamada);
+  // a identificação da chamada está no registrador A. Quando há um processo
+  // corrente, o registrador A foi salvo no descritor desse processo; caso
+  // contrário, foi salvo em self->regA. Usar o valor correto evita ver A==0
+  // quando o processo realmente colocou um valor em A antes de executar CHAMAS.
+  int caller_idx_local = self->idx_corrente;
+  int id_chamada = (caller_idx_local == -1) ? self->regA : self->processos[caller_idx_local].regA;
+  /* Evita spam quando a chamada é 0 (comum em alguns programas): imprime
+     a mensagem apenas se o SO estiver em modo verbose ou se a chamada
+     não for 0. */
+  if (self->verbose || id_chamada != 0) {
+    console_printf("SO: chamada de sistema %d", id_chamada);
+  }
+
+  /* Diagnóstico leve: reporta (apenas uma vez) qual processo/PC chamou o
+     sistema para ajudar a identificar loops. Não reporta repetidas vezes;
+     guarda (pid,pc) em buffer circular de tamanho 32. */
+  int caller_idx = self->idx_corrente;
+  int caller_pid = (caller_idx == -1) ? 0 : self->processos[caller_idx].pid;
+  int caller_pc = (caller_idx == -1) ? self->regPC : self->processos[caller_idx].regPC;
+  int found = 0;
+  for (int i = 0; i < 32; i++) {
+    if (self->diag_buf_pid[i] == caller_pid && self->diag_buf_pc[i] == caller_pc) { found = 1; break; }
+  }
+  if (!found) {
+    // adiciona no buffer e imprime diagnóstico compacto
+    int idx = self->diag_buf_next % 32;
+    self->diag_buf_pid[idx] = caller_pid;
+    self->diag_buf_pc[idx] = caller_pc;
+    self->diag_buf_next = (self->diag_buf_next + 1) % 32;
+    console_printf("SO-DIAG: CHAMAS de pid=%d idx=%d PC=%03d A=%d", caller_pid, caller_idx, caller_pc, id_chamada);
+  }
   switch (id_chamada) {
+    case 0:
+      // syscall 0 não definida: tratar como NOP retornando 0 para o chamador
+      if (self->idx_corrente == -1) {
+        self->regA = 0;
+      } else {
+        self->processos[self->idx_corrente].regA = 0;
+      }
+      return;
     case SO_LE:
       so_chamada_le(self);
       break;
@@ -325,8 +741,15 @@ static void so_trata_irq_chamada_sistema(so_t *self)
       break;
     default:
       console_printf("SO: chamada de sistema desconhecida (%d)", id_chamada);
-      // t2: deveria matar o processo
-      self->erro_interno = true;
+      // Em vez de tratar como erro interno que para a CPU, retornamos
+      // código de erro (-1) no registrador A do chamador e deixamos o
+      // sistema continuar. Isso evita que uma syscall não implementada
+      // congele a simulação quando o usuário digita comandos do UI.
+      if (self->idx_corrente == -1) {
+        self->regA = -1;
+      } else {
+        self->processos[self->idx_corrente].regA = -1;
+      }
   }
 }
 
@@ -334,77 +757,133 @@ static void so_trata_irq_chamada_sistema(so_t *self)
 // faz a leitura de um dado da entrada corrente do processo, coloca o dado no reg A
 static void so_chamada_le(so_t *self)
 {
-  // implementação com espera ocupada
-  //   t2: deveria realizar a leitura somente se a entrada estiver disponível,
-  //     senão, deveria bloquear o processo.
-  //   no caso de bloqueio do processo, a leitura (e desbloqueio) deverá
-  //     ser feita mais tarde, em tratamentos pendentes em outra interrupção,
-  //     ou diretamente em uma interrupção específica do dispositivo, se for
-  //     o caso
-  // implementação lendo direto do terminal A
-  //   t2: deveria usar dispositivo de entrada corrente do processo
-  for (;;) {  // espera ocupada!
-    int estado;
-    if (es_le(self->es, D_TERM_A_TECLADO_OK, &estado) != ERR_OK) {
-      console_printf("SO: problema no acesso ao estado do teclado");
+  // bloqueante: se não houver processo chamador (modo SO), mantém espera ocupada
+  int caller_idx = self->idx_corrente;
+  int dev_ok, dev_read;
+  if (caller_idx == -1) {
+    dev_ok = D_TERM_A_TECLADO_OK;
+    dev_read = D_TERM_A_TECLADO;
+    // sem processo: mantém comportamento de espera ocupada
+    for (;;) {
+      int estado;
+      if (es_le(self->es, dev_ok, &estado) != ERR_OK) {
+        console_printf("SO: problema no acesso ao estado do teclado");
+        self->erro_interno = true;
+        return;
+      }
+      if (estado != 0) break;
+      console_tictac(self->console);
+    }
+    int dado;
+    if (es_le(self->es, dev_read, &dado) != ERR_OK) {
+      console_printf("SO: problema no acesso ao teclado");
       self->erro_interno = true;
       return;
     }
-    if (estado != 0) break;
-    // como não está saindo do SO, a unidade de controle não está executando seu laço.
-    // esta gambiarra faz pelo menos a console ser atualizada
-    // t2: com a implementação de bloqueio de processo, esta gambiarra não
-    //   deve mais existir.
-    console_tictac(self->console);
+    self->regA = dado;
+    return;
   }
+
+  // com processo chamador: verifica disponibilidade e, se não pronto, bloqueia
+  proc_t *pr = &self->processos[caller_idx];
+  dev_ok = pr->dev_entrada + (TERM_TECLADO_OK - TERM_TECLADO);
+  dev_read = pr->dev_entrada;
+  int estado;
+  if (es_le(self->es, dev_ok, &estado) != ERR_OK) {
+    console_printf("SO: problema no acesso ao estado do teclado");
+    self->erro_interno = true;
+    return;
+  }
+  if (estado == 0) {
+    // bloqueia o processo e registra leitura pendente
+    pr->pending_es_op = 1; // LE pendente
+    pr->pending_es_data = 0;
+    // antes de bloquear, atualiza prioridade com o tempo executado
+    if (pr->quantum > 0) {
+      int t_exec = pr->quantum - self->quantum_restante;
+      double frac = (double)t_exec / (double)pr->quantum;
+      pr->prio = (pr->prio + frac) / 2.0;
+    }
+    pr->estado = PROC_BLOQUEADO;
+    // não está na fila enquanto bloqueado
+    pr->in_queue = 0;
+    self->idx_corrente = -1; // força escalonamento
+    return;
+  }
+
+  // dispositivo pronto: faz a leitura imediatamente
   int dado;
-  if (es_le(self->es, D_TERM_A_TECLADO, &dado) != ERR_OK) {
+  if (es_le(self->es, dev_read, &dado) != ERR_OK) {
     console_printf("SO: problema no acesso ao teclado");
     self->erro_interno = true;
     return;
   }
-  // escreve no reg A do processador
-  // (na verdade, na posição onde o processador vai pegar o A quando retornar da int)
-  // t2: se houvesse processo, deveria escrever no reg A do processo
-  // t2: o acesso só deve ser feito nesse momento se for possível; se não, o processo
-  //   é bloqueado, e o acesso só deve ser feito mais tarde (e o processo desbloqueado)
-  self->regA = dado;
+  pr->regA = dado;
 }
 
 // implementação da chamada se sistema SO_ESCR
 // escreve o valor do reg X na saída corrente do processo
 static void so_chamada_escr(so_t *self)
 {
-  // implementação com espera ocupada
-  //   t2: deveria bloquear o processo se dispositivo ocupado
-  // implementação escrevendo direto do terminal A
-  //   t2: deveria usar o dispositivo de saída corrente do processo
-  for (;;) {
-    int estado;
-    if (es_le(self->es, D_TERM_A_TELA_OK, &estado) != ERR_OK) {
-      console_printf("SO: problema no acesso ao estado da tela");
+  // bloqueante: se não houver processo chamador (modo SO), mantém espera ocupada
+  int caller_idx = self->idx_corrente;
+  if (caller_idx == -1) {
+    int dev_ok = D_TERM_A_TELA_OK;
+    int dev_write = D_TERM_A_TELA;
+    for (;;) {
+      int estado;
+      if (es_le(self->es, dev_ok, &estado) != ERR_OK) {
+        console_printf("SO: problema no acesso ao estado da tela");
+        self->erro_interno = true;
+        return;
+      }
+      if (estado != 0) break;
+      console_tictac(self->console);
+    }
+    int dado = self->regX;
+    if (es_escreve(self->es, dev_write, dado) != ERR_OK) {
+      console_printf("SO: problema no acesso à tela");
       self->erro_interno = true;
       return;
     }
-    if (estado != 0) break;
-    // como não está saindo do SO, a unidade de controle não está executando seu laço.
-    // esta gambiarra faz pelo menos a console ser atualizada
-    // t2: não deve mais existir quando houver suporte a processos, porque o SO não poderá
-    //   executar por muito tempo, permitindo a execução do laço da unidade de controle
-    console_tictac(self->console);
+    self->regA = 0;
+    return;
   }
-  int dado;
-  // está lendo o valor de X e escrevendo o de A direto onde o processador colocou/vai pegar
-  // t2: deveria usar os registradores do processo que está realizando a E/S
-  // t2: caso o processo tenha sido bloqueado, esse acesso deve ser realizado em outra execução
-  //   do SO, quando ele verificar que esse acesso já pode ser feito.
-  dado = self->regX;
-  if (es_escreve(self->es, D_TERM_A_TELA, dado) != ERR_OK) {
+
+  // com processo chamador: verifica disponibilidade e, se não pronto, bloqueia
+  proc_t *pr = &self->processos[caller_idx];
+  int dev_ok = pr->dev_saida + (TERM_TELA_OK - TERM_TELA);
+  int dev_write = pr->dev_saida;
+  int estado;
+  if (es_le(self->es, dev_ok, &estado) != ERR_OK) {
+    console_printf("SO: problema no acesso ao estado da tela");
+    self->erro_interno = true;
+    return;
+  }
+  if (estado == 0) {
+    // bloqueia o processo e registra escrita pendente
+    pr->pending_es_op = 2; // ESCR pendente
+    pr->pending_es_data = pr->regX; // salva o dado a escrever
+    // antes de bloquear, atualiza prioridade com o tempo executado
+    if (pr->quantum > 0) {
+      int t_exec = pr->quantum - self->quantum_restante;
+      double frac = (double)t_exec / (double)pr->quantum;
+      pr->prio = (pr->prio + frac) / 2.0;
+    }
+    pr->estado = PROC_BLOQUEADO;
+    pr->in_queue = 0;
+    self->idx_corrente = -1; // força escalonamento
+    return;
+  }
+
+  // dispositivo pronto: faz a escrita imediatamente
+  int dado = pr->regX;
+  if (es_escreve(self->es, dev_write, dado) != ERR_OK) {
     console_printf("SO: problema no acesso à tela");
     self->erro_interno = true;
     return;
   }
-  self->regA = 0;
+  pr->regA = 0;
 }
 
 // implementação da chamada se sistema SO_CRIA_PROC
@@ -415,42 +894,164 @@ static void so_chamada_cria_proc(so_t *self)
   // quem chamou o sistema não vai mais ser executado, coitado!
   // t2: deveria criar um novo processo
 
-  // em X está o endereço onde está o nome do arquivo
-  int ender_proc;
-  // t2: deveria ler o X do descritor do processo criador
-  ender_proc = self->regX;
+  // em X está o endereço onde está o nome do arquivo (na memória do processo
+  // que fez a chamada). obtém X a partir do descritor do processo chamador,
+  // se houver um processo corrente, senão usa o campo temporário do SO.
+  int caller_idx = self->idx_corrente;
+  int ender_proc = (caller_idx == -1) ? self->regX : self->processos[caller_idx].regX;
   char nome[100];
-  if (copia_str_da_mem(100, nome, self->mem, ender_proc)) {
-    int ender_carga = so_carrega_programa(self, nome);
-    if (ender_carga > 0) {
-      // t2: deveria escrever no PC do descritor do processo criado
-      self->regPC = ender_carga;
-      return;
-    } // else?
+  if (!copia_str_da_mem(100, nome, self->mem, ender_proc)) {
+    // erro na leitura do nome
+    if (caller_idx == -1) self->regA = -1; else self->processos[caller_idx].regA = -1;
+    return;
   }
-  // deveria escrever -1 (se erro) ou o PID do processo criado (se OK) no reg A
-  //   do processo que pediu a criação
-  self->regA = -1;
+
+  int ender_carga = so_carrega_programa(self, nome);
+  if (ender_carga < 0) {
+    if (caller_idx == -1) self->regA = -1; else self->processos[caller_idx].regA = -1;
+    return;
+  }
+
+  // aloca uma entrada na tabela de processos
+  int idx_new = so_aloca_processo(self);
+  if (idx_new == -1) {
+    // sem espaço
+    if (caller_idx == -1) self->regA = -1; else self->processos[caller_idx].regA = -1;
+    return;
+  }
+
+  // inicializa o descritor do processo criado
+  proc_t *pr = &self->processos[idx_new];
+  pr->regPC = ender_carga;
+  pr->regA = 0;
+  pr->regX = 0;
+  pr->regERRO = ERR_OK;
+  pr->estado = PROC_PRONTO;
+  pr->prio = 0.5;
+  pr->quantum = self->quantum;
+
+  pr->prio = 0.5;
+  pr->quantum = self->quantum;
+  // coloca o processo na fila de prontos
+  enqueue_proc(self, idx_new);
+
+  // retorna o pid do processo criado no reg A do chamador
+  if (caller_idx == -1) self->regA = pr->pid; else self->processos[caller_idx].regA = pr->pid;
 }
 
 // implementação da chamada se sistema SO_MATA_PROC
 // mata o processo com pid X (ou o processo corrente se X é 0)
 static void so_chamada_mata_proc(so_t *self)
 {
-  // t2: deveria matar um processo
-  // ainda sem suporte a processos, retorna erro -1
-  console_printf("SO: SO_MATA_PROC não implementada");
-  self->regA = -1;
+  // mata o processo com pid X (ou o processo corrente se X == 0)
+  int caller_idx = self->idx_corrente;
+  int pid_x = (caller_idx == -1) ? self->regX : self->processos[caller_idx].regX;
+  int target_pid = pid_x;
+  if (target_pid == 0) {
+    if (caller_idx == -1) {
+      // não há processo corrente para matar
+      self->regA = -1;
+      return;
+    }
+    target_pid = self->processos[caller_idx].pid;
+  }
+
+  int idx_found = -1;
+  for (int i = 0; i < SO_MAX_PROCESSOS; i++) {
+    if (self->processos[i].pid == target_pid) { idx_found = i; break; }
+  }
+  if (idx_found == -1) {
+    // pid não encontrado
+    if (caller_idx == -1) self->regA = -1; else self->processos[caller_idx].regA = -1;
+    return;
+  }
+
+  // marca o processo como morto
+  self->processos[idx_found].estado = PROC_MORTO;
+  // registra tempo de término
+  self->processos[idx_found].end_tick = (int)self->tick_count;
+
+  // se for o processo corrente, libera o processador
+  if (self->idx_corrente == idx_found) {
+    self->idx_corrente = -1;
+  }
+
+  // acorda processos que estavam esperando por este pid
+  for (int j = 0; j < SO_MAX_PROCESSOS; j++) {
+    if (self->processos[j].waiting_pid == target_pid) {
+      self->processos[j].waiting_pid = 0;
+      if (self->processos[j].estado == PROC_BLOQUEADO) {
+        self->processos[j].estado = PROC_PRONTO;
+        enqueue_proc(self, j);
+      }
+      self->processos[j].regA = 0; // retorno OK
+    }
+  }
+
+  // retorno 0 (sucesso) no reg A do chamador
+  if (caller_idx == -1) self->regA = 0; else self->processos[caller_idx].regA = 0;
+
+  // se o processo morto era o init, imprime relatório final
+  if (target_pid == self->init_pid) {
+    so_imprime_relatorio(self);
+  }
 }
 
 // implementação da chamada se sistema SO_ESPERA_PROC
 // espera o fim do processo com pid X
 static void so_chamada_espera_proc(so_t *self)
 {
-  // t2: deveria bloquear o processo se for o caso (e desbloquear na morte do esperado)
-  // ainda sem suporte a processos, retorna erro -1
-  console_printf("SO: SO_ESPERA_PROC não implementada");
-  self->regA = -1;
+  int caller_idx = self->idx_corrente;
+  int pid_x = (caller_idx == -1) ? self->regX : self->processos[caller_idx].regX;
+  if (caller_idx == -1) {
+    // sem processo chamador, não faz sentido bloquear
+    self->regA = -1;
+    return;
+  }
+
+  if (pid_x == 0) {
+    // esperar por si mesmo não faz sentido
+    self->processos[caller_idx].regA = -1;
+    return;
+  }
+
+  // procura o pid
+  int idx_found = -1;
+  for (int i = 0; i < SO_MAX_PROCESSOS; i++) {
+    if (self->processos[i].pid == pid_x) { idx_found = i; break; }
+  }
+  if (idx_found == -1) {
+    // pid não existe
+    self->processos[caller_idx].regA = -1;
+    return;
+  }
+
+  // se já estiver morto, retorna OK
+  if (self->processos[idx_found].estado == PROC_MORTO) {
+    self->processos[caller_idx].regA = 0;
+    return;
+  }
+
+  // não pode esperar por si mesmo
+  if (idx_found == caller_idx) {
+    self->processos[caller_idx].regA = -1;
+    return;
+  }
+
+  // bloqueia o chamador até que o processo alvo termine
+  // antes de bloquear, atualiza prioridade do chamador com o tempo executado
+  proc_t *caller = &self->processos[caller_idx];
+  if (caller->quantum > 0) {
+    int t_exec = caller->quantum - self->quantum_restante;
+    double frac = (double)t_exec / (double)caller->quantum;
+    caller->prio = (caller->prio + frac) / 2.0;
+  }
+  self->processos[caller_idx].waiting_pid = pid_x;
+  self->processos[caller_idx].estado = PROC_BLOQUEADO;
+  // não está na fila enquanto bloqueado
+  self->processos[caller_idx].in_queue = 0;
+  // libera CPU para escalonar outro processo
+  self->idx_corrente = -1;
 }
 
 
@@ -468,7 +1069,7 @@ static int so_carrega_programa(so_t *self, char *nome_do_executavel)
     console_printf("Erro na leitura do programa '%s'\n", nome_do_executavel);
     return -1;
   }
-
+  
   int end_ini = prog_end_carga(prog);
   int end_fim = end_ini + prog_tamanho(prog);
 

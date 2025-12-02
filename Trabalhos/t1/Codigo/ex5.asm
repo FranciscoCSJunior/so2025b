@@ -9,8 +9,14 @@ TELAOK  DEFINE 7
 
 LIMPA   DEFINE 10 ; \n, limpa a linha
 
+; novo dispositivo rand (registro em main.c: D_RAND = 18)
+RND     DEFINE 18
+
          cargi str1
          chama escstr
+         ; escolhe segredo aleatório lendo o dispositivo RND
+         le RND
+         armm segredo
 laco     chama lechute
          chama vechute
          desvz laco
@@ -61,7 +67,7 @@ msg_peq  string 'muito pequeno, tente novamente '
 msg_gr   string 'muito grande, tente novamente '
 msg_ok   string 'parabéns, você acertou!!'
 chute    espaco 1
-segredo  valor 42
+segredo  espaco 1
 
 ; função para ler um char da entrada (retorna em A)
 lechar  espaco 1

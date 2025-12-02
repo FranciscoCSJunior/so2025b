@@ -10,6 +10,7 @@ typedef struct so_t so_t;
 
 #include "memoria.h"
 #include "mmu.h"
+#include "tabpag.h"
 #include "cpu.h"
 #include "es.h"
 #include "console.h" // só para uma gambiarra
@@ -17,6 +18,58 @@ typedef struct so_t so_t;
 so_t *so_cria(cpu_t *cpu, mem_t *mem, mmu_t *mmu,
               es_t *es, console_t *console);
 void so_destroi(so_t *self);
+
+// --- T2 compatibility: process table, syscalls and scheduler helpers ---
+
+// número máximo de processos que o SO suporta na tabela (valor inicial)
+#define SO_MAX_PROCESSOS 64
+
+// estados possíveis de um processo
+typedef enum {
+    PROC_MORTO = 0,
+    PROC_PRONTO,
+    PROC_EXECUTANDO,
+    PROC_BLOQUEADO
+} proc_estado_t;
+
+// descrição de um processo (entrada da tabela de processos)
+typedef struct proc_t {
+    int pid;
+    proc_estado_t estado;
+    int regA;
+    int regPC;
+    int regX;
+    int regERRO;
+    int dev_entrada;
+    int dev_saida;
+    int waiting_pid;
+    int regComplemento;
+    int pending_es_op;
+    int pending_es_data;
+    int in_queue;
+    double prio;
+    int quantum;
+    tabpag_t *tabpag; // tabela de páginas do processo (T3)
+    int created_tick;
+    int end_tick;
+    int num_preempcoes;
+    int entries_pronto;
+    int entries_bloqueado;
+    int entries_exec;
+    long long time_pronto;
+    long long time_bloqueado;
+    long long time_exec;
+    int last_state_tick;
+    int last_scheduled_tick;
+    int last_unblock_tick;
+    long long response_time_accum;
+    int response_count;
+} proc_t;
+
+// scheduler modes
+#define SCHED_RR 0
+#define SCHED_PRIO 1
+
 
 // Chamadas de sistema
 // Uma chamada de sistema é realizada colocando a identificação da

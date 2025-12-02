@@ -30,7 +30,11 @@ controle_t *controle_cria(cpu_t *cpu, console_t *console, relogio_t *relogio)
   self->cpu = cpu;
   self->console = console;
   self->relogio = relogio;
-  self->estado = parado;
+  /* por padrão inicia em 'parado', mas permite ativar auto-run via SO_AUTORUN=1 */
+  {
+    char *v = getenv("SO_AUTORUN");
+    if (v != NULL && v[0] == '1') self->estado = executando; else self->estado = parado;
+  }
 
   return self;
 }

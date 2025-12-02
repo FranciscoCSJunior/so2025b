@@ -16,6 +16,7 @@
 
 #include <stdlib.h>
 #include <stdio.h>
+#include <string.h>
 
 // constantes
 #define MEM_TAM 10000        // tamanho da memória principal
@@ -121,7 +122,7 @@ static void destroi_hardware(hardware_t *hw)
   mem_destroi(hw->mem);
 }
 
-int main()
+int main(int argc, char **argv)
 {
   hardware_t hw;
   so_t *so;
@@ -130,6 +131,13 @@ int main()
   cria_hardware(&hw);
   // cria o sistema operacional
   so = so_cria(hw.cpu, hw.mem, hw.es, hw.console);
+  // permite selecionar o scheduler via argumento de linha de comando (primeiro
+  // argumento: "RR" ou "PRIO"). Se nenhum argumento for fornecido, usa RR.
+  if (argc > 1 && strcmp(argv[1], "PRIO") == 0) {
+    so_set_scheduler_mode(so, SCHED_PRIO);
+  } else {
+    so_set_scheduler_mode(so, SCHED_RR);
+  }
 
   // executa o laço principal do controlador
   controle_laco(hw.controle);
